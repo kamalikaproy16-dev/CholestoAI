@@ -168,51 +168,104 @@ def predict_scores(model, image_batch: np.ndarray) -> np.ndarray:
 # 4. GRAD-CAM EXPLANATION
 # ============================================================
 
+def _tensor_rank(layer):
+    """Return the rank of a layer's symbolic output, if available."""
+    try:
+        output = layer.output
+        if isinstance(output, (list, tuple)):
+            return None
+        return len(output.shape)
+    except Exception:
+        return None
+
+
 def find_last_conv_layer(model):
+    """
+    Find a feature-map layer that is connected to the outer model inputs.
+
+    Important: do not recursively return a Conv2D layer buried inside a nested
+    model. Its symbolic output may belong to the nested model's graph, which
+    causes the 'output is not connected to inputs' Grad-CAM error.
+    """
     requested_name = str(CONFIG.get("last_conv_layer", "")).strip()
+
+    # A configured layer is accepted only when it is a top-level layer and
+    # exposes a 4-D feature map in the outer model graph.
     if requested_name:
         try:
-            return model.get_layer(requested_name)
+            candidate = model.get_layer(requested_name)
+            if _tensor_rank(candidate) == 4:
+                return candidate
         except Exception:
             pass
 
-    found_layers = []
+    candidates = []
+    for layer in getattr(model, "layers", []):
+        layer_name = layer.__class__.__name__.lower()
 
-    def walk(container):
-        for layer in getattr(container, "layers", []):
-            if isinstance(layer, tf.keras.layers.Conv2D):
-                found_layers.append(layer)
-            if isinstance(layer, tf.keras.Model):
-                walk(layer)
+        # Direct convolution layers, including separable/depthwise variants.
+        is_convolution = "conv" in layer_name
+        # A nested model can itself be a connected feature extractor. Use its
+        # output as a whole rather than reaching into its internal graph.
+        is_nested_feature_model = (
+            isinstance(layer, tf.keras.Model) and _tensor_rank(layer) == 4
+        )
 
-    walk(model)
-    return found_layers[-1] if found_layers else None
+        if (is_convolution or is_nested_feature_model) and _tensor_rank(layer) == 4:
+            candidates.append(layer)
+
+    return candidates[-1] if candidates else None
 
 
 def make_gradcam(model, image_batch: np.ndarray, class_index: int):
     target_layer = find_last_conv_layer(model)
     if target_layer is None:
-        raise RuntimeError("No Conv2D layer was found in the trained model.")
+        raise RuntimeError(
+            "No connected 4-D convolutional feature layer was found. "
+            "Grad-CAM requires a CNN feature map; check the model architecture."
+        )
 
     try:
+        # Use the selected top-level layer's output. This avoids referencing
+        # an internal layer output from a nested model's separate graph.
         grad_model = tf.keras.Model(
             inputs=model.inputs,
             outputs=[target_layer.output, model.output],
         )
+
         with tf.GradientTape() as tape:
             conv_outputs, predictions = grad_model(image_batch, training=False)
+            if isinstance(predictions, (list, tuple)):
+                raise RuntimeError("The model has multiple outputs; one output is expected.")
             class_score = predictions[:, class_index]
 
         gradients = tape.gradient(class_score, conv_outputs)
         if gradients is None:
-            raise RuntimeError("Gradients could not be calculated.")
+            raise RuntimeError(
+                "Gradients are disconnected from the selected feature layer. "
+                "Set last_conv_layer in model_config.json to a connected "
+                "top-level convolutional layer."
+            )
 
+        # Grad-CAM: spatially average gradients, then weight feature maps.
         pooled_gradients = tf.reduce_mean(gradients, axis=(0, 1, 2))
-        conv_outputs = conv_outputs[0]
-        heatmap = tf.reduce_sum(conv_outputs * pooled_gradients, axis=-1)
+        feature_maps = conv_outputs[0]
+        heatmap = tf.reduce_sum(feature_maps * pooled_gradients, axis=-1)
         heatmap = tf.maximum(heatmap, 0)
-        heatmap = heatmap / (tf.reduce_max(heatmap) + tf.keras.backend.epsilon())
+
+        maximum = tf.reduce_max(heatmap)
+        heatmap = tf.where(
+            maximum > 0,
+            heatmap / (maximum + tf.keras.backend.epsilon()),
+            tf.zeros_like(heatmap),
+        )
         heatmap = heatmap.numpy()
+
+        if not np.all(np.isfinite(heatmap)) or float(np.max(heatmap)) <= 0:
+            raise RuntimeError(
+                "The selected layer produced an empty Grad-CAM map. "
+                "Try a different connected convolutional layer."
+            )
 
         heatmap_image = Image.fromarray(
             np.uint8(np.clip(heatmap, 0, 1) * 255)
@@ -220,9 +273,11 @@ def make_gradcam(model, image_batch: np.ndarray, class_index: int):
             (INPUT_SIZE[1], INPUT_SIZE[0]),
             Image.Resampling.BILINEAR,
         )
+
         heat = np.asarray(heatmap_image, dtype=np.float32) / 255.0
         colored_heat = cm.get_cmap("jet")(heat)[..., :3]
-        return Image.fromarray(np.uint8(colored_heat * 255))
+        return Image.fromarray(np.uint8(np.clip(colored_heat, 0, 1) * 255))
+
     except Exception as exc:
         raise RuntimeError(
             "Grad-CAM could not be generated for this model graph. "
