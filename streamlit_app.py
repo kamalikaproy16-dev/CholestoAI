@@ -306,7 +306,7 @@ def make_gradcam(model, image_batch: np.ndarray, class_index: int) -> Image.Imag
         )
 
         heat = np.asarray(heatmap_image, dtype=np.float32) / 255.0
-        colored_heat = cm.get_cmap("jet")(heat)[..., :3]
+        colored_heat = cm.jet(heat)[..., :3]
         colored_heat = np.uint8(np.clip(colored_heat, 0.0, 1.0) * 255)
 
         return Image.fromarray(colored_heat, mode="RGB")
