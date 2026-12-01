@@ -168,107 +168,138 @@ def predict_scores(model, image_batch: np.ndarray) -> np.ndarray:
 # 4. GRAD-CAM EXPLANATION
 # ============================================================
 
-def _tensor_rank(layer):
-    """Return the rank of a layer's symbolic output, if available."""
+def _find_mobilenetv2_backbone(model):
+    """
+    Find the nested MobileNetV2 feature extractor used by the training model.
+    The notebook architecture places MobileNetV2 inside the outer classifier.
+    """
+    for index, layer in enumerate(model.layers):
+        if isinstance(layer, tf.keras.Model):
+            try:
+                layer.get_layer("out_relu")
+                return layer, index
+            except (ValueError, AttributeError):
+                continue
+
+    # Fallback: look for a nested model with a MobileNetV2-like name.
+    for index, layer in enumerate(model.layers):
+        if isinstance(layer, tf.keras.Model) and "mobilenetv2" in layer.name.lower():
+            return layer, index
+
+    raise RuntimeError(
+        "The nested MobileNetV2 backbone was not found. "
+        "This Grad-CAM implementation expects the MobileNetV2 architecture "
+        "used to train CholestoAI."
+    )
+
+
+def _call_inference_layer(layer, tensor):
+    """Call a model layer in inference mode, including layers without training=."""
     try:
-        output = layer.output
-        if isinstance(output, (list, tuple)):
-            return None
-        return len(output.shape)
-    except Exception:
-        return None
+        return layer(tensor, training=False)
+    except TypeError:
+        return layer(tensor)
 
 
-def find_last_conv_layer(model):
+def make_gradcam(model, image_batch: np.ndarray, class_index: int) -> Image.Image:
     """
-    Find a feature-map layer that is connected to the outer model inputs.
+    Grad-CAM for the nested MobileNetV2 architecture from the training notebook.
 
-    Important: do not recursively return a Conv2D layer buried inside a nested
-    model. Its symbolic output may belong to the nested model's graph, which
-    causes the 'output is not connected to inputs' Grad-CAM error.
+    The outer model's preprocessing layers are replayed once, then the nested
+    MobileNetV2 feature extractor and original classification head are connected
+    into one graph. No model weights are changed.
     """
-    requested_name = str(CONFIG.get("last_conv_layer", "")).strip()
+    try:
+        backbone, backbone_index = _find_mobilenetv2_backbone(model)
 
-    # A configured layer is accepted only when it is a top-level layer and
-    # exposes a 4-D feature map in the outer model graph.
-    if requested_name:
         try:
-            candidate = model.get_layer(requested_name)
-            if _tensor_rank(candidate) == 4:
-                return candidate
-        except Exception:
-            pass
+            target_layer = backbone.get_layer("out_relu")
+        except ValueError:
+            target_layer = backbone.get_layer("Conv_1")
 
-    candidates = []
-    for layer in getattr(model, "layers", []):
-        layer_name = layer.__class__.__name__.lower()
-
-        # Direct convolution layers, including separable/depthwise variants.
-        is_convolution = "conv" in layer_name
-        # A nested model can itself be a connected feature extractor. Use its
-        # output as a whole rather than reaching into its internal graph.
-        is_nested_feature_model = (
-            isinstance(layer, tf.keras.Model) and _tensor_rank(layer) == 4
+        # This model returns both the target feature map and the backbone output.
+        feature_model = tf.keras.Model(
+            inputs=backbone.input,
+            outputs=[target_layer.output, backbone.output],
+            name="cholestoai_mobilenetv2_gradcam_features",
         )
 
-        if (is_convolution or is_nested_feature_model) and _tensor_rank(layer) == 4:
-            candidates.append(layer)
+        # Recreate the outer model's preprocessing path up to the backbone.
+        # This is important because MobileNetV2 preprocessing is embedded
+        # in the trained model and must not be applied a second time.
+        x = model.inputs[0]
+        for layer in model.layers[:backbone_index]:
+            if isinstance(layer, tf.keras.layers.InputLayer):
+                continue
+            x = _call_inference_layer(layer, x)
 
-    return candidates[-1] if candidates else None
+        conv_features, backbone_output = feature_model(x, training=False)
 
+        # Reuse the exact trained classification-head layers and weights.
+        predictions = backbone_output
+        for layer in model.layers[backbone_index + 1:]:
+            predictions = _call_inference_layer(layer, predictions)
 
-def make_gradcam(model, image_batch: np.ndarray, class_index: int):
-    target_layer = find_last_conv_layer(model)
-    if target_layer is None:
-        raise RuntimeError(
-            "No connected 4-D convolutional feature layer was found. "
-            "Grad-CAM requires a CNN feature map; check the model architecture."
-        )
-
-    try:
-        # Use the selected top-level layer's output. This avoids referencing
-        # an internal layer output from a nested model's separate graph.
+        # Both outputs now belong to a graph whose input is the outer model input.
         grad_model = tf.keras.Model(
             inputs=model.inputs,
-            outputs=[target_layer.output, model.output],
+            outputs=[conv_features, predictions],
+            name="cholestoai_gradcam_model",
         )
 
+        image_batch = tf.convert_to_tensor(image_batch, dtype=tf.float32)
+        if image_batch.shape.rank == 3:
+            image_batch = tf.expand_dims(image_batch, axis=0)
+        if image_batch.shape.rank != 4:
+            raise ValueError(
+                f"Expected image batch with rank 4; received shape {image_batch.shape}."
+            )
+
+        class_index = int(class_index)
+
         with tf.GradientTape() as tape:
-            conv_outputs, predictions = grad_model(image_batch, training=False)
-            if isinstance(predictions, (list, tuple)):
-                raise RuntimeError("The model has multiple outputs; one output is expected.")
-            class_score = predictions[:, class_index]
+            conv_outputs, class_predictions = grad_model(
+                image_batch, training=False
+            )
+            number_of_classes = class_predictions.shape[-1]
+            if number_of_classes is None:
+                number_of_classes = int(tf.shape(class_predictions)[-1].numpy())
+            if class_index < 0 or class_index >= int(number_of_classes):
+                raise ValueError(
+                    f"Class index {class_index} is outside the model output range."
+                )
+            class_score = tf.reduce_sum(class_predictions[:, class_index])
 
         gradients = tape.gradient(class_score, conv_outputs)
         if gradients is None:
             raise RuntimeError(
-                "Gradients are disconnected from the selected feature layer. "
-                "Set last_conv_layer in model_config.json to a connected "
-                "top-level convolutional layer."
+                "Gradients are disconnected from the MobileNetV2 feature map. "
+                "The loaded model may not match the supplied training architecture."
             )
 
-        # Grad-CAM: spatially average gradients, then weight feature maps.
-        pooled_gradients = tf.reduce_mean(gradients, axis=(0, 1, 2))
-        feature_maps = conv_outputs[0]
-        heatmap = tf.reduce_sum(feature_maps * pooled_gradients, axis=-1)
-        heatmap = tf.maximum(heatmap, 0)
+        # Grad-CAM: average gradients over spatial dimensions to obtain channel weights.
+        channel_weights = tf.reduce_mean(gradients, axis=(1, 2))
+        feature_map = conv_outputs[0]
+        weights = channel_weights[0]
+        heatmap = tf.reduce_sum(feature_map * weights, axis=-1)
+        heatmap = tf.nn.relu(heatmap)
 
         maximum = tf.reduce_max(heatmap)
-        heatmap = tf.where(
-            maximum > 0,
-            heatmap / (maximum + tf.keras.backend.epsilon()),
-            tf.zeros_like(heatmap),
-        )
-        heatmap = heatmap.numpy()
-
-        if not np.all(np.isfinite(heatmap)) or float(np.max(heatmap)) <= 0:
+        maximum_value = float(maximum.numpy())
+        if not np.isfinite(maximum_value) or maximum_value <= 0:
             raise RuntimeError(
-                "The selected layer produced an empty Grad-CAM map. "
-                "Try a different connected convolutional layer."
+                "The calculated Grad-CAM map is empty or non-finite for this image."
             )
 
+        heatmap = heatmap / (maximum + tf.keras.backend.epsilon())
+        heatmap = heatmap.numpy()
+
+        if not np.all(np.isfinite(heatmap)):
+            raise RuntimeError("Grad-CAM produced non-finite heatmap values.")
+
+        # Resize to the model input size, then apply the JET colour map.
         heatmap_image = Image.fromarray(
-            np.uint8(np.clip(heatmap, 0, 1) * 255)
+            np.uint8(np.clip(heatmap, 0.0, 1.0) * 255)
         ).resize(
             (INPUT_SIZE[1], INPUT_SIZE[0]),
             Image.Resampling.BILINEAR,
@@ -276,12 +307,14 @@ def make_gradcam(model, image_batch: np.ndarray, class_index: int):
 
         heat = np.asarray(heatmap_image, dtype=np.float32) / 255.0
         colored_heat = cm.get_cmap("jet")(heat)[..., :3]
-        return Image.fromarray(np.uint8(np.clip(colored_heat, 0, 1) * 255))
+        colored_heat = np.uint8(np.clip(colored_heat, 0.0, 1.0) * 255)
+
+        return Image.fromarray(colored_heat, mode="RGB")
 
     except Exception as exc:
         raise RuntimeError(
-            "Grad-CAM could not be generated for this model graph. "
-            f"Technical detail: {exc}"
+            "Grad-CAM could not be generated for the loaded MobileNetV2 model. "
+            f"Technical detail: {type(exc).__name__}: {exc}"
         ) from exc
 
 
