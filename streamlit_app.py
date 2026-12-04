@@ -47,8 +47,8 @@ DEFAULT_CONFIG = {
         "Normal Tympanic Membrane",
     ],
     "input_size": [224, 224],
-    "preprocessing": "zero_to_255",
-    "last_conv_layer": "",
+    "preprocessing": "mobilenet_v2_internal",
+    "gradcam_layer": "gradcam_features",
 }
 
 try:
@@ -122,7 +122,7 @@ def preprocess_image(image: Image.Image) -> np.ndarray:
     )
     array = np.asarray(image, dtype=np.float32)
 
-    if PREPROCESSING == "zero_to_255":
+    if PREPROCESSING in ("zero_to_255", "mobilenet_v2_internal"):
         pass
     elif PREPROCESSING == "zero_to_one":
         array = array / 255.0
@@ -168,153 +168,53 @@ def predict_scores(model, image_batch: np.ndarray) -> np.ndarray:
 # 4. GRAD-CAM EXPLANATION
 # ============================================================
 
-def _find_mobilenetv2_backbone(model):
-    """
-    Find the nested MobileNetV2 feature extractor used by the training model.
-    The notebook architecture places MobileNetV2 inside the outer classifier.
-    """
-    for index, layer in enumerate(model.layers):
-        if isinstance(layer, tf.keras.Model):
-            try:
-                layer.get_layer("out_relu")
-                return layer, index
-            except (ValueError, AttributeError):
-                continue
-
-    # Fallback: look for a nested model with a MobileNetV2-like name.
-    for index, layer in enumerate(model.layers):
-        if isinstance(layer, tf.keras.Model) and "mobilenetv2" in layer.name.lower():
-            return layer, index
-
-    raise RuntimeError(
-        "The nested MobileNetV2 backbone was not found. "
-        "This Grad-CAM implementation expects the MobileNetV2 architecture "
-        "used to train CholestoAI."
-    )
-
-
-def _call_inference_layer(layer, tensor):
-    """Call a model layer in inference mode, including layers without training=."""
-    try:
-        return layer(tensor, training=False)
-    except TypeError:
-        return layer(tensor)
-
-
 def make_gradcam(model, image_batch: np.ndarray, class_index: int) -> Image.Image:
-    """
-    Grad-CAM for the nested MobileNetV2 architecture from the training notebook.
-
-    The outer model's preprocessing layers are replayed once, then the nested
-    MobileNetV2 feature extractor and original classification head are connected
-    into one graph. No model weights are changed.
-    """
+    """Grad-CAM using the explicitly named feature layer in the trained model."""
     try:
-        backbone, backbone_index = _find_mobilenetv2_backbone(model)
-
-        try:
-            target_layer = backbone.get_layer("out_relu")
-        except ValueError:
-            target_layer = backbone.get_layer("Conv_1")
-
-        # This model returns both the target feature map and the backbone output.
-        feature_model = tf.keras.Model(
-            inputs=backbone.input,
-            outputs=[target_layer.output, backbone.output],
-            name="cholestoai_mobilenetv2_gradcam_features",
-        )
-
-        # Recreate the outer model's preprocessing path up to the backbone.
-        # This is important because MobileNetV2 preprocessing is embedded
-        # in the trained model and must not be applied a second time.
-        x = model.inputs[0]
-        for layer in model.layers[:backbone_index]:
-            if isinstance(layer, tf.keras.layers.InputLayer):
-                continue
-            x = _call_inference_layer(layer, x)
-
-        conv_features, backbone_output = feature_model(x, training=False)
-
-        # Reuse the exact trained classification-head layers and weights.
-        predictions = backbone_output
-        for layer in model.layers[backbone_index + 1:]:
-            predictions = _call_inference_layer(layer, predictions)
-
-        # Both outputs now belong to a graph whose input is the outer model input.
+        target_layer_name = CONFIG.get("gradcam_layer", "gradcam_features")
+        target_layer = model.get_layer(target_layer_name)
         grad_model = tf.keras.Model(
             inputs=model.inputs,
-            outputs=[conv_features, predictions],
+            outputs=[target_layer.output, model.output],
             name="cholestoai_gradcam_model",
         )
 
-        image_batch = tf.convert_to_tensor(image_batch, dtype=tf.float32)
-        if image_batch.shape.rank == 3:
-            image_batch = tf.expand_dims(image_batch, axis=0)
-        if image_batch.shape.rank != 4:
-            raise ValueError(
-                f"Expected image batch with rank 4; received shape {image_batch.shape}."
-            )
-
-        class_index = int(class_index)
+        image_tensor = tf.convert_to_tensor(image_batch, dtype=tf.float32)
+        if image_tensor.shape.rank == 3:
+            image_tensor = tf.expand_dims(image_tensor, axis=0)
+        if image_tensor.shape.rank != 4:
+            raise ValueError(f"Expected rank-4 image batch; got {image_tensor.shape}.")
 
         with tf.GradientTape() as tape:
-            conv_outputs, class_predictions = grad_model(
-                image_batch, training=False
-            )
-            number_of_classes = class_predictions.shape[-1]
-            if number_of_classes is None:
-                number_of_classes = int(tf.shape(class_predictions)[-1].numpy())
-            if class_index < 0 or class_index >= int(number_of_classes):
-                raise ValueError(
-                    f"Class index {class_index} is outside the model output range."
-                )
-            class_score = tf.reduce_sum(class_predictions[:, class_index])
+            feature_maps, predictions = grad_model(image_tensor, training=False)
+            class_score = predictions[:, int(class_index)]
 
-        gradients = tape.gradient(class_score, conv_outputs)
+        gradients = tape.gradient(class_score, feature_maps)
         if gradients is None:
-            raise RuntimeError(
-                "Gradients are disconnected from the MobileNetV2 feature map. "
-                "The loaded model may not match the supplied training architecture."
-            )
+            raise RuntimeError("Gradients are disconnected from the gradcam_features layer.")
 
-        # Grad-CAM: average gradients over spatial dimensions to obtain channel weights.
-        channel_weights = tf.reduce_mean(gradients, axis=(1, 2))
-        feature_map = conv_outputs[0]
-        weights = channel_weights[0]
-        heatmap = tf.reduce_sum(feature_map * weights, axis=-1)
-        heatmap = tf.nn.relu(heatmap)
+        weights = tf.reduce_mean(gradients, axis=(1, 2))
+        cam = tf.reduce_sum(feature_maps[0] * weights[0][tf.newaxis, tf.newaxis, :], axis=-1)
+        cam = tf.nn.relu(cam)
+        peak = tf.reduce_max(cam)
+        peak_value = float(peak.numpy())
+        if not np.isfinite(peak_value) or peak_value <= 0:
+            raise RuntimeError("Grad-CAM returned an empty heatmap.")
 
-        maximum = tf.reduce_max(heatmap)
-        maximum_value = float(maximum.numpy())
-        if not np.isfinite(maximum_value) or maximum_value <= 0:
-            raise RuntimeError(
-                "The calculated Grad-CAM map is empty or non-finite for this image."
-            )
-
-        heatmap = heatmap / (maximum + tf.keras.backend.epsilon())
-        heatmap = heatmap.numpy()
-
-        if not np.all(np.isfinite(heatmap)):
-            raise RuntimeError("Grad-CAM produced non-finite heatmap values.")
-
-        # Resize to the model input size, then apply the JET colour map.
-        heatmap_image = Image.fromarray(
-            np.uint8(np.clip(heatmap, 0.0, 1.0) * 255)
-        ).resize(
-            (INPUT_SIZE[1], INPUT_SIZE[0]),
-            Image.Resampling.BILINEAR,
+        cam = (cam / (peak + tf.keras.backend.epsilon())).numpy()
+        cam = np.clip(cam, 0.0, 1.0)
+        cam_image = Image.fromarray(np.uint8(cam * 255)).resize(
+            (INPUT_SIZE[1], INPUT_SIZE[0]), Image.Resampling.BILINEAR
         )
-
-        heat = np.asarray(heatmap_image, dtype=np.float32) / 255.0
-        colored_heat = cm.jet(heat)[..., :3]
-        colored_heat = np.uint8(np.clip(colored_heat, 0.0, 1.0) * 255)
-
-        return Image.fromarray(colored_heat, mode="RGB")
+        heat = np.asarray(cam_image, dtype=np.float32) / 255.0
+        colored = cm.jet(heat)[..., :3]
+        colored = np.uint8(np.clip(colored, 0.0, 1.0) * 255)
+        return Image.fromarray(colored, mode="RGB")
 
     except Exception as exc:
         raise RuntimeError(
-            "Grad-CAM could not be generated for the loaded MobileNetV2 model. "
-            f"Technical detail: {type(exc).__name__}: {exc}"
+            f"Grad-CAM failed using layer '{CONFIG.get('gradcam_layer', 'gradcam_features')}': "
+            f"{type(exc).__name__}: {exc}"
         ) from exc
 
 
@@ -733,3 +633,148 @@ st.markdown(
     appropriate consent and authorization.
     """
 )
+
+
+# ============================================================
+# 8. MODEL PERFORMANCE DASHBOARD (HELD-OUT TEST SET)
+# ============================================================
+
+import csv
+import matplotlib.pyplot as plt
+
+EVALUATION_PATH = ROOT / "evaluation_results.json"
+METRICS_CSV_PATH = ROOT / "class_wise_metrics.csv"
+CONFUSION_IMAGE_PATH = ROOT / "confusion_matrix.png"
+TRAINING_CURVES_PATH = ROOT / "training_curves.png"
+
+@st.cache_data
+def load_evaluation_data():
+    if not EVALUATION_PATH.is_file():
+        return None, None
+    with EVALUATION_PATH.open("r", encoding="utf-8") as f:
+        evaluation = json.load(f)
+    metrics = None
+    if METRICS_CSV_PATH.is_file():
+        import pandas as pd
+        metrics = pd.read_csv(METRICS_CSV_PATH)
+    return evaluation, metrics
+
+
+def create_performance_pdf(evaluation, metrics):
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm)
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("CholestoAI - Model Performance Report", styles["Title"]),
+        Spacer(1, 5*mm),
+        Paragraph("Evaluation on the held-out test set", styles["Heading2"]),
+        Paragraph(f"Overall accuracy: {evaluation['accuracy']*100:.2f}%", styles["BodyText"]),
+        Paragraph(f"Macro precision: {evaluation['macro_precision']*100:.2f}%", styles["BodyText"]),
+        Paragraph(f"Macro recall: {evaluation['macro_recall']*100:.2f}%", styles["BodyText"]),
+        Paragraph(f"Macro F1-score: {evaluation['macro_f1']*100:.2f}%", styles["BodyText"]),
+        Spacer(1, 5*mm),
+        Paragraph("Confusion matrix", styles["Heading2"]),
+    ]
+    cmatrix = evaluation.get("confusion_matrix", [])
+    names = evaluation.get("class_names", CLASS_NAMES)
+    table_data = [["Actual \ Predicted"] + names]
+    for name, row in zip(names, cmatrix):
+        table_data.append([name] + [str(v) for v in row])
+    table = Table(table_data, repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#183153")),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        ("GRID", (0,0), (-1,-1), 0.5, colors.grey),
+        ("PADDING", (0,0), (-1,-1), 6),
+    ]))
+    story.extend([table, Spacer(1, 5*mm), Paragraph("Class-wise one-vs-rest statistics", styles["Heading2"])])
+    if metrics is not None:
+        headers = ["Class", "TP", "TN", "FP", "FN", "Sensitivity", "Specificity", "PPV", "NPV", "F1-score"]
+        rows = [headers]
+        for _, r in metrics.iterrows():
+            rows.append([str(r.get("Class", "")), str(int(r["TP"])), str(int(r["TN"])),
+                         str(int(r["FP"])), str(int(r["FN"])),
+                         f"{float(r['Sensitivity'])*100:.1f}%", f"{float(r['Specificity'])*100:.1f}%",
+                         f"{float(r['PPV'])*100:.1f}%", f"{float(r['NPV'])*100:.1f}%",
+                         f"{float(r['F1-score'])*100:.1f}%"])
+        stats_table = Table(rows, repeatRows=1)
+        stats_table.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#183153")),
+            ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+            ("GRID", (0,0), (-1,-1), 0.35, colors.grey),
+            ("FONTSIZE", (0,0), (-1,-1), 7),
+            ("PADDING", (0,0), (-1,-1), 4),
+        ]))
+        story.append(stats_table)
+    story.extend([Spacer(1, 6*mm), Paragraph(
+        "Research limitation: these estimates are based on a small held-out test set and are not evidence of clinical validation. "
+        "PPV and NPV depend on prevalence in the evaluated population. This tool must not be used as a standalone diagnostic system.",
+        styles["BodyText"]
+    )])
+    doc.build(story)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+evaluation, class_metrics = load_evaluation_data()
+if evaluation is not None:
+    st.divider()
+    st.header("Model Performance Dashboard")
+    st.caption("Results below describe the held-out test set used during model evaluation; they do not change when a visitor uploads a new image.")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Accuracy", f"{evaluation['accuracy']*100:.2f}%")
+    k2.metric("Macro precision", f"{evaluation['macro_precision']*100:.2f}%")
+    k3.metric("Macro recall", f"{evaluation['macro_recall']*100:.2f}%")
+    k4.metric("Macro F1-score", f"{evaluation['macro_f1']*100:.2f}%")
+
+    dash_tab1, dash_tab2, dash_tab3 = st.tabs(["Confusion matrix", "Class-wise statistics", "Training curves"])
+    with dash_tab1:
+        cmatrix = np.asarray(evaluation["confusion_matrix"], dtype=int)
+        fig, ax = plt.subplots(figsize=(8, 6))
+        image = ax.imshow(cmatrix, cmap="Blues")
+        ax.set_xticks(range(len(CLASS_NAMES)), CLASS_NAMES, rotation=20, ha="right")
+        ax.set_yticks(range(len(CLASS_NAMES)), CLASS_NAMES)
+        ax.set_xlabel("Predicted class")
+        ax.set_ylabel("Actual class")
+        ax.set_title("CholestoAI Confusion Matrix")
+        threshold = cmatrix.max() / 2 if cmatrix.size else 0
+        for i in range(cmatrix.shape[0]):
+            for j in range(cmatrix.shape[1]):
+                ax.text(j, i, str(cmatrix[i, j]), ha="center", va="center",
+                        color="white" if cmatrix[i, j] > threshold else "#202020", fontsize=13)
+        fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+        fig.tight_layout()
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
+    with dash_tab2:
+        if class_metrics is not None:
+            display_metrics = class_metrics.copy()
+            percent_cols = ["Sensitivity", "Specificity", "PPV", "NPV", "Precision", "Recall", "F1-score"]
+            for col in percent_cols:
+                if col in display_metrics.columns:
+                    display_metrics[col] = display_metrics[col].map(lambda x: f"{float(x)*100:.2f}%")
+            st.dataframe(display_metrics, use_container_width=True, hide_index=True)
+            st.caption("TP, TN, FP and FN are calculated one-vs-rest for each class.")
+        else:
+            st.warning("class_wise_metrics.csv was not found.")
+    with dash_tab3:
+        if TRAINING_CURVES_PATH.is_file():
+            st.image(str(TRAINING_CURVES_PATH), caption="Training and validation accuracy/loss")
+        else:
+            st.info("training_curves.png was not found in the application folder.")
+
+    if class_metrics is not None:
+        st.download_button(
+            "Download class-wise metrics (CSV)",
+            data=class_metrics.to_csv(index=False).encode("utf-8"),
+            file_name="CholestoAI_Class_Wise_Metrics.csv",
+            mime="text/csv",
+        )
+    st.download_button(
+        "Download model performance report (PDF)",
+        data=create_performance_pdf(evaluation, class_metrics),
+        file_name="CholestoAI_Model_Performance_Report.pdf",
+        mime="application/pdf",
+    )
+else:
+    st.warning("Model evaluation files are missing. Add evaluation_results.json and class_wise_metrics.csv beside streamlit_app.py.")

@@ -1,14 +1,18 @@
-
 {
-  "class_names": [
-    "Central Perforation",
-    "Cholesteatoma",
-    "Normal Tympanic Membrane"
-  ],
-  "input_size": [
-    224,
-    224
-  ],
-  "preprocessing": "zero_to_255",
-  "last_conv_layer": ""
+    "class_names": [
+        "Central Perforation",
+        "Cholesteatoma",
+        "Normal Tympanic Membrane"
+    ],
+    "input_size": [
+        224,
+        224
+    ],
+    "channels": 3,
+    "input_range": [
+        0,
+        255
+    ],
+    "preprocessing": "mobilenet_v2_internal",
+    "gradcam_layer": "gradcam_features"
 }

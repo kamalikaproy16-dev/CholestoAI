@@ -1,0 +1,72 @@
+{
+    "accuracy": 0.8974358974358975,
+    "macro_precision": 0.8888888888888888,
+    "macro_recall": 0.9060606060606061,
+    "macro_f1": 0.8824561403508772,
+    "class_wise_metrics": [
+        {
+            "Class": "Central Perforation",
+            "TP": 18,
+            "TN": 19,
+            "FP": 0,
+            "FN": 2,
+            "Sensitivity": 0.9,
+            "Specificity": 1.0,
+            "PPV": 1.0,
+            "NPV": 0.9047619047619048,
+            "Precision": 1.0,
+            "Recall": 0.9,
+            "F1-score": 0.9473684210526316
+        },
+        {
+            "Class": "Cholesteatoma",
+            "TP": 8,
+            "TN": 27,
+            "FP": 4,
+            "FN": 0,
+            "Sensitivity": 1.0,
+            "Specificity": 0.8709677419354839,
+            "PPV": 0.6666666666666666,
+            "NPV": 1.0,
+            "Precision": 0.6666666666666666,
+            "Recall": 1.0,
+            "F1-score": 0.8
+        },
+        {
+            "Class": "Normal Tympanic Membrane",
+            "TP": 9,
+            "TN": 28,
+            "FP": 0,
+            "FN": 2,
+            "Sensitivity": 0.8181818181818182,
+            "Specificity": 1.0,
+            "PPV": 1.0,
+            "NPV": 0.9333333333333333,
+            "Precision": 1.0,
+            "Recall": 0.8181818181818182,
+            "F1-score": 0.9
+        }
+    ],
+    "confusion_matrix": [
+        [
+            18,
+            2,
+            0
+        ],
+        [
+            0,
+            8,
+            0
+        ],
+        [
+            0,
+            2,
+            9
+        ]
+    ],
+    "class_names": [
+        "Central Perforation",
+        "Cholesteatoma",
+        "Normal Tympanic Membrane"
+    ]
+}

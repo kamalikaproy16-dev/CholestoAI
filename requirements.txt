@@ -1,6 +1,7 @@
 streamlit==1.41.1
 tensorflow-cpu==2.16.1
 numpy<2
-Pillow>=10.0,<12
-matplotlib>=3.8,<4
-reportlab>=4.0
+pandas
+matplotlib
+Pillow
+reportlab
