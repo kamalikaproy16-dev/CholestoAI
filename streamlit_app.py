@@ -189,45 +189,82 @@ def find_last_conv_layer(model):
     return found_layers[-1] if found_layers else None
 
 
+
 def make_gradcam(model, image_batch: np.ndarray, class_index: int):
-    target_layer = find_last_conv_layer(model)
-    if target_layer is None:
-        raise RuntimeError("No Conv2D layer was found in the trained model.")
+    """
+    Generate Grad-CAM using the explicitly named gradcam_features layer.
+    """
 
     try:
+        # Use the exact feature layer from our newly trained model
+        target_layer = model.get_layer("gradcam_features")
+
+        # Create a model that returns feature maps and predictions
         grad_model = tf.keras.Model(
             inputs=model.inputs,
-            outputs=[target_layer.output, model.output],
+            outputs=[target_layer.output, model.output]
         )
+
+        # Calculate gradients
         with tf.GradientTape() as tape:
-            conv_outputs, predictions = grad_model(image_batch, training=False)
+            conv_outputs, predictions = grad_model(
+                image_batch, training=False
+            )
             class_score = predictions[:, class_index]
 
-        gradients = tape.gradient(class_score, conv_outputs)
+        gradients = tape.gradient(
+            class_score, conv_outputs
+        )
+
         if gradients is None:
             raise RuntimeError("Gradients could not be calculated.")
 
-        pooled_gradients = tf.reduce_mean(gradients, axis=(0, 1, 2))
+        # Calculate channel-wise importance weights
+        pooled_gradients = tf.reduce_mean(
+            gradients, axis=(0, 1, 2)
+        )
+
+        # Generate heatmap
         conv_outputs = conv_outputs[0]
-        heatmap = tf.reduce_sum(conv_outputs * pooled_gradients, axis=-1)
+
+        heatmap = tf.reduce_sum(
+            conv_outputs * pooled_gradients,
+            axis=-1
+        )
+
         heatmap = tf.maximum(heatmap, 0)
-        heatmap = heatmap / (tf.reduce_max(heatmap) + tf.keras.backend.epsilon())
+
+        heatmap = heatmap / (
+            tf.reduce_max(heatmap) + tf.keras.backend.epsilon()
+        )
+
         heatmap = heatmap.numpy()
 
+        # Resize heatmap to original model input dimensions
         heatmap_image = Image.fromarray(
             np.uint8(np.clip(heatmap, 0, 1) * 255)
         ).resize(
             (INPUT_SIZE[1], INPUT_SIZE[0]),
-            Image.Resampling.BILINEAR,
+            Image.Resampling.BILINEAR
         )
-        heat = np.asarray(heatmap_image, dtype=np.float32) / 255.0
+
+        # Apply JET colormap
+        heat = np.asarray(
+            heatmap_image, dtype=np.float32
+        ) / 255.0
+
         colored_heat = cm.get_cmap("jet")(heat)[..., :3]
-        return Image.fromarray(np.uint8(colored_heat * 255))
+
+        return Image.fromarray(
+            np.uint8(colored_heat * 255)
+        )
+
     except Exception as exc:
         raise RuntimeError(
-            "Grad-CAM could not be generated for this model graph. "
+            "Grad-CAM generation failed. "
             f"Technical detail: {exc}"
         ) from exc
+
 
 
 def make_overlay(original: Image.Image, heatmap: Image.Image) -> Image.Image:
